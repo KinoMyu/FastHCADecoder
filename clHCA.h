@@ -4,8 +4,13 @@
 #define CLHCA_H
 
 #include <stddef.h>
+#include <vector>
 
 // Copyright (c) 2017 にゃが
+
+#define HCA_VERSION_V200 0x0200
+#define HCA_VERSION_V300 0x0300 
+#define HCA_CHANNEL_CONFIG_AMBISONICS 0x80  // v3.02+
 
 //--------------------------------------------------
 // HCA(High Compression Audio)クラス
@@ -22,6 +27,8 @@ public:
     // チェックサム
     static unsigned short CheckSum(void *data, int size, unsigned short sum = 0);
 
+    static unsigned long long DeriveKey(unsigned long long key, unsigned int subKey);
+
     // ヘッダ情報をコンソール出力
     bool PrintInfo(const char *filenameHCA);
 
@@ -31,6 +38,8 @@ public:
     unsigned int get_channelCount() const;
     unsigned int get_blockCount() const;
     unsigned int get_blockSize() const;
+    unsigned int get_version() const;
+    bool is_vbr() const;
 
 private:
     struct stHeader {//ファイル情報 (必須)
@@ -57,7 +66,7 @@ private:
         unsigned char r06;             // 不明(0x80)(0x20)
         unsigned char r07;             // 不明(0)(0x20)
         unsigned char r08;             // 不明(0)(8)
-        unsigned char reserve1;        // 予約
+        unsigned char reserve1;        // M/Sステレオ (v3.0)
         unsigned char reserve2;        // 予約
     };
     struct stDecode {//デコード情報 (圧縮情報かデコード情報のどちらか一つが必須)
@@ -120,8 +129,9 @@ private:
     unsigned int _comp_r07;
     unsigned int _comp_r08;
     unsigned int _comp_r09;
-    unsigned int _vbr_r01;
-    unsigned int _vbr_r02;
+    unsigned int _ms_stereo;
+    unsigned int _vbr_r01;             // VBR: 最大フレームサイズ
+    unsigned int _vbr_r02;             // VBR: ノイズレベル
     unsigned int _ath_type;
     unsigned int _loopStart;
     unsigned int _loopEnd;
@@ -157,6 +167,9 @@ private:
         void Init56(unsigned int key1, unsigned int key2);
         void Init56_CreateTable(unsigned char *table, unsigned char key);
     }_cipher;
+public:
+    struct stChannel;
+private:
     class clData {
     public:
         clData(void *data, int size);
@@ -166,6 +179,7 @@ private:
         void AddBit(int bitSize);
         unsigned char *getData();
     private:
+        friend struct clHCA::stChannel;
         unsigned char *_data;
         int _size;
         int _bit;
@@ -180,12 +194,17 @@ private:
         int type;
         unsigned char *value3;
         unsigned int count;
+        unsigned char noises[0x80];
+        unsigned int noiseCount;
+        unsigned int validCount;
         float wav1[0x80];
         float wav2[0x80];
-        void Decode1(clData *data, unsigned int a, int b, unsigned char *ath);
+        void Decode1(clData *data, unsigned int a, int b, unsigned char *ath, unsigned int version, unsigned int minRes, unsigned int maxRes);
         void Decode2(clData *data);
-        void Decode3(unsigned int a, unsigned int b, unsigned int c, unsigned int d);
-        void Decode4(int index, unsigned int a, unsigned int b, unsigned int c);
+        unsigned int NoiseSteps(unsigned int minRes, unsigned int msStereo) const;
+        void DecodeNoise(unsigned int minRes, unsigned int msStereo, unsigned int &random);
+        void Decode3(unsigned int a, unsigned int b, unsigned int c, unsigned int d, unsigned int version);
+        void Decode4(int index, unsigned int a, unsigned int b, unsigned int c, unsigned int msStereo);
         void Decode5(float* wavebuffer, unsigned int channelCount, float volume);
     };
     bool PrepDecode(stChannel* channels);
@@ -196,7 +215,12 @@ private:
     unsigned int _loopNum;
     unsigned char *hcafileptr;
     unsigned int _wavheadersize;
+    std::vector<unsigned int> _frameOffsets;
+    std::vector<unsigned int> _blockRandom;
     bool Decode(void *data, unsigned int size, unsigned int address);
+    bool BuildFrameIndex(const unsigned char *data, size_t size);
+    void BuildNoiseSeeds();
+    unsigned int HfrChannelCount() const;
     void (*_modeFunction)(clHCA *, unsigned int, void *, float *);
     static void DecodeToMemory_DecodeModeFloat(float f, void *ptr);
     static void DecodeToMemory_DecodeMode8bit (float f, void *ptr);

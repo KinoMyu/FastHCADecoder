@@ -9,6 +9,13 @@
 #include <utility>
 #include "clHCA.h"
 
+#if defined(__SSE2__) || defined(_M_X64) || (defined(_M_IX86_FP) && _M_IX86_FP >= 2)
+#define HCA_USE_SSE2 1
+#include <emmintrin.h>
+#else
+#define HCA_USE_SSE2 0
+#endif
+
 //--------------------------------------------------
 // インライン関数
 //--------------------------------------------------
@@ -36,11 +43,20 @@ clHCA::clHCA(unsigned int ciphKey1, unsigned int ciphKey2, unsigned int subKey) 
 {
     if (subKey)
     {
-        unsigned long long key = (unsigned long long) _ciph_key2 << 32 | _ciph_key1;
-        key *= (subKey << 16) | ((unsigned short)~subKey + 2);
+        unsigned long long key = DeriveKey((unsigned long long) _ciph_key2 << 32 | _ciph_key1, subKey);
         _ciph_key1 = key & 0xFFFFFFFF;
         _ciph_key2 = key >> 32;
     }
+}
+
+unsigned long long clHCA::DeriveKey(unsigned long long key, unsigned int subKey)
+{
+    // keycode * ((subkey << 16) | (u16)(~subkey + 2))
+    if (subKey)
+    {
+        key *= ((unsigned long long)subKey << 16) | ((unsigned short)~subKey + 2u);
+    }
+    return key;
 }
 
 clHCA &clHCA::operator=(clHCA &&other) noexcept
@@ -65,6 +81,7 @@ clHCA &clHCA::operator=(clHCA &&other) noexcept
     _comp_r07 = other._comp_r07;
     _comp_r08 = other._comp_r08;
     _comp_r09 = other._comp_r09;
+    _ms_stereo = other._ms_stereo;
     _vbr_r01 = other._vbr_r01;
     _vbr_r02 = other._vbr_r02;
     _ath_type = other._ath_type;
@@ -85,6 +102,8 @@ clHCA &clHCA::operator=(clHCA &&other) noexcept
     _mode = other._mode;
     _modeFunction = other._modeFunction;
     _wavheadersize = other._wavheadersize;
+    _frameOffsets = std::move(other._frameOffsets);
+    _blockRandom = std::move(other._blockRandom);
     return *this;
 }
 
@@ -176,6 +195,9 @@ bool clHCA::PrintInfo(const char *filenameHCA) {
         _dataOffset = bswap(hca->dataOffset);
         printf("コーデック: HCA\n");
         printf("バージョン: %d.%d\n", _version >> 8, _version & 0xFF);
+        if (_version > 0x0300) {
+            printf("※ 未確認のバージョンです。v3.0として扱います。\n");
+        }
         //if(size<_dataOffset)return false;
         if (CheckSum(hca, _dataOffset))printf("※ ヘッダが破損しています。改変してる場合もこの警告が出ます。\n");
     }
@@ -223,27 +245,42 @@ bool clHCA::PrintInfo(const char *filenameHCA) {
         _comp_r06 = comp->r06;
         _comp_r07 = comp->r07;
         _comp_r08 = comp->r08;
-        unsigned int bps = _samplingRate * _blockSize / 128;
-        if (bps<1000000)printf("ビットレート: %gkbps CBR (固定ビットレート)\n", bps / 1000.0f);
-        else printf("ビットレート: %gMbps CBR (固定ビットレート)\n", bps / 1000000.0f);
-        printf("ブロックサイズ: 0x%X\n", _blockSize);
-        if (!(_blockSize >= 8 && _blockSize <= 0xFFFF)) {
-            printf("※ ブロックサイズの範囲は8～65535(0xFFFF)です。v1.3では0でVBRになるようになってましたが、v2.0から廃止されたようです。\n");
+        _ms_stereo = comp->reserve1;
+        if (_blockSize) {
+            unsigned int bps = _samplingRate * _blockSize / 128;
+            if (bps<1000000)printf("ビットレート: %gkbps CBR (固定ビットレート)\n", bps / 1000.0f);
+            else printf("ビットレート: %gMbps CBR (固定ビットレート)\n", bps / 1000000.0f);
+            printf("ブロックサイズ: 0x%X\n", _blockSize);
         }
-        printf("comp1: %d\n", _comp_r01);
-        printf("comp2: %d\n", _comp_r02);
-        if (!(/*_comp_r01 >= 0 &&*/ _comp_r01 <= _comp_r02 && _comp_r02 <= 0x1F)) {
-            printf("※ comp1とcomp2の範囲は0<=comp1<=comp2<=31です。v2.0現在、comp1は1、comp2は15で固定されています。\n");
+        else {
+            printf("ブロックサイズ: 0 (VBR)\n");
+        }
+        printf("comp1 (最小分解能): %d\n", _comp_r01);
+        printf("comp2 (最大分解能): %d\n", _comp_r02);
+        if (_version < 0x0300) {
+            if (!(_comp_r01 == 1 && _comp_r02 == 15)) {
+                printf("※ v2.0以前では、comp1は1、comp2は15で固定されています。\n");
+            }
+        }
+        else if (!(_comp_r01 <= _comp_r02 && _comp_r02 <= 15)) {
+            printf("※ v3.0のcomp1とcomp2の範囲は0<=comp1<=comp2<=15です。\n");
+        }
+        if (_comp_r01 == 0) {
+            printf("※ 最小分解能が0のため、ノイズ補間が有効です。(v3.0)\n");
         }
         printf("comp3: %d\n", _comp_r03);
         if (!_comp_r03) {
             printf("※ comp3は1以上の値です。\n");
         }
         printf("comp4: %d\n", _comp_r04);
+        if (_comp_r04 & HCA_CHANNEL_CONFIG_AMBISONICS) {
+            printf("※ アンビソニックス (v3.02)\n");
+        }
         printf("comp5: %d\n", _comp_r05);
         printf("comp6: %d\n", _comp_r06);
         printf("comp7: %d\n", _comp_r07);
         printf("comp8: %d\n", _comp_r08);
+        printf("M/Sステレオ: %s\n", _ms_stereo ? "あり (v3.0)" : "なし");
     }
 
     // dec
@@ -258,12 +295,14 @@ bool clHCA::PrintInfo(const char *filenameHCA) {
         _comp_r06 = ((dec->enableCount2) ? dec->count2 : dec->count1) + 1;
         _comp_r07 = _comp_r05 - _comp_r06;
         _comp_r08 = 0;
-        unsigned int bps = _samplingRate * _blockSize / 128;
-        if (bps<1000000)printf("ビットレート: %gkbps CBR (固定ビットレート)\n", bps / 1000.0f);
-        else printf("ビットレート: %gMbps CBR (固定ビットレート)\n", bps / 1000000.0f);
-        printf("ブロックサイズ: 0x%X\n", _blockSize);
-        if (!(_blockSize >= 8 && _blockSize <= 0xFFFF)) {
-            printf("※ ブロックサイズの範囲は8～65535(0xFFFF)です。v1.3では0でVBRになるようになってましたが、v2.0から廃止されたようです。\n");
+        if (_blockSize) {
+            unsigned int bps = _samplingRate * _blockSize / 128;
+            if (bps<1000000)printf("ビットレート: %gkbps CBR (固定ビットレート)\n", bps / 1000.0f);
+            else printf("ビットレート: %gMbps CBR (固定ビットレート)\n", bps / 1000000.0f);
+            printf("ブロックサイズ: 0x%X\n", _blockSize);
+        }
+        else {
+            printf("ブロックサイズ: 0 (VBR)\n");
         }
         printf("dec1: %d\n", _comp_r01);
         printf("dec2: %d\n", _comp_r02);
@@ -288,15 +327,15 @@ bool clHCA::PrintInfo(const char *filenameHCA) {
         stVBR *vbr = (stVBR *)s; s += sizeof(stVBR);
         _vbr_r01 = bswap(vbr->r01);
         _vbr_r02 = bswap(vbr->r02);
-        printf("ビットレート: VBR (可変ビットレート) ※v2.0で廃止されています。\n");
+        printf("ビットレート: VBR (可変ビットレート)\n");
         if (!(_blockSize == 0)) {
             printf("※ compまたはdecチャンクですでにCBRが指定されています。\n");
         }
-        printf("vbr1: %d\n", _vbr_r01);
-        if (!(/*_vbr_r01 >= 0 &&*/ _vbr_r01 <= 0x1FF)) {
-            printf("※ vbr1の範囲は0～511(0x1FF)です。\n");
+        printf("VBR最大フレームサイズ: 0x%X\n", _vbr_r01);
+        if (!(_vbr_r01 > 8 && _vbr_r01 <= 0x1FF)) {
+            printf("※ VBR最大フレームサイズの範囲は9～511(0x1FF)です。\n");
         }
-        printf("vbr2: %d\n", _vbr_r02);
+        printf("VBRノイズレベル: %d\n", _vbr_r02);
     }
     else {
         _vbr_r01 = 0;
@@ -306,7 +345,7 @@ bool clHCA::PrintInfo(const char *filenameHCA) {
     // ath
     if ((*(unsigned int *)s & 0x7F7F7F7F) == 0x00687461) {
         stATH *ath = (stATH *)s; s += 6;//s+=sizeof(stATH);
-        _ath_type = ath->type;
+        _ath_type = bswap(ath->type);
         printf("ATHタイプ:%d ※v2.0から廃止されています。\n", _ath_type);
     }
     else {
@@ -448,6 +487,12 @@ bool clHCA::Decrypt(const char *filenameHCA) {
     if ((*(unsigned int *)s & 0x7F7F7F7F) == 0x00726276) {
         stVBR *vbr = (stVBR *)s; s += sizeof(stVBR);
         vbr->vbr &= 0x7F7F7F7F;
+        _vbr_r01 = bswap(vbr->r01);
+        _vbr_r02 = bswap(vbr->r02);
+    }
+    else {
+        _vbr_r01 = 0;
+        _vbr_r02 = 0;
     }
 
     // ath
@@ -497,8 +542,19 @@ bool clHCA::Decrypt(const char *filenameHCA) {
     // 初期化
     if (!_ath.Init(_ath_type, _samplingRate)) { delete[] data; fclose(fp); return false; }
     if (!_cipher.Init(_ciph_type, _ciph_key1, _ciph_key2)) { delete[] data; fclose(fp); return false; }
-    unsigned char *data2 = new unsigned char[_blockSize];
-    if (!data2) { delete[] data; fclose(fp); return false; }
+
+    // ブロックデータを読み込み (VBRではフレーム位置の索引が必要)
+    fseek(fp, 0, SEEK_END);
+    long fileSize = ftell(fp);
+    size_t bodySize = (fileSize > (long)size) ? (size_t)(fileSize - size) : 0;
+    if (_blockSize) {
+        size_t cbrSize = (size_t)_blockCount * _blockSize;
+        if (bodySize > cbrSize) bodySize = cbrSize;
+    }
+    std::vector<unsigned char> body(bodySize);
+    fseek(fp, size, SEEK_SET);
+    if (bodySize && fread(body.data(), 1, bodySize, fp) != bodySize) { delete[] data; fclose(fp); return false; }
+    if (!BuildFrameIndex(body.data(), bodySize)) { delete[] data; fclose(fp); return false; }
 
     // ヘッダを書き込み
     *(unsigned short *)&data[size - 2] = bswap(CheckSum(data, size - 2));
@@ -508,16 +564,15 @@ bool clHCA::Decrypt(const char *filenameHCA) {
 
     // ブロックデータを復号化
     if (_ciph_type != 0) {
-        for (unsigned int i = 0, a = size; i<_blockCount; i++, a += _blockSize) {
-            fseek(fp, a, SEEK_SET);
-            fread(data2, _blockSize, 1, fp);
-            _cipher.Mask(data2, _blockSize);
-            *(unsigned short *)&data2[_blockSize - 2] = bswap(CheckSum(data2, _blockSize - 2));
-            fseek(fp, a, SEEK_SET);
-            fwrite(data2, _blockSize, 1, fp);
+        for (unsigned int i = 0; i<_blockCount; i++) {
+            unsigned char *frame = body.data() + _frameOffsets[i];
+            unsigned int frameSize = _frameOffsets[i + 1] - _frameOffsets[i];
+            _cipher.Mask(frame, frameSize);
+            *(unsigned short *)&frame[frameSize - 2] = bswap(CheckSum(frame, frameSize - 2));
         }
+        fseek(fp, size, SEEK_SET);
+        fwrite(body.data(), 1, _frameOffsets[_blockCount], fp);
     }
-    delete[] data2;
 
     // 閉じる
     fclose(fp);
@@ -666,9 +721,27 @@ bool clHCA::Analyze(void *&wavptr, size_t &sz, const char *filenameHCA, float vo
     memcpy((char*)wavptr + seekhead, &wavData, sizeof(wavData));
     seekhead += sizeof(wavRiff);
     delete[] data1;
-    hcafileptr = new unsigned char[_blockCount * _blockSize];
+
+    // ブロックデータを読み込み (CBR: blockCount*blockSize, VBR: ファイル末尾まで)
+    fseek(fp1, 0, SEEK_END);
+    long fileSize = ftell(fp1);
+    size_t bodySize = (fileSize > (long)header.dataOffset) ? (size_t)(fileSize - header.dataOffset) : 0;
+    if (_blockSize) {
+        bodySize = (size_t)_blockCount * _blockSize;  // CBR: short files are zero-filled as before
+    }
+    delete[] hcafileptr;
+    hcafileptr = new unsigned char[bodySize + 1];
+    memset(hcafileptr, 0, bodySize + 1);
     fseek(fp1, header.dataOffset, SEEK_SET);
-    fread(hcafileptr, _blockCount, _blockSize, fp1);
+    fread(hcafileptr, 1, bodySize, fp1);
+    if (!BuildFrameIndex(hcafileptr, bodySize)) {
+        delete[] hcafileptr; hcafileptr = nullptr;
+        operator delete(wavptr); wavptr = nullptr; sz = 0;
+        fclose(fp);
+        return false;
+    }
+    BuildNoiseSeeds();
+
     _wavheadersize = wavRiff.riffSize - wavData.dataSize + 8;
     _loopNum = loop;
     // 閉じる
@@ -689,21 +762,28 @@ void clHCA::AsyncDecode(stChannel *channels, float *wavebuffer, unsigned int blo
 			memset(&(channels[i].wav2), 0, 0x80 * sizeof(float));
 		}
 	}
+    const unsigned int hfrChannels = HfrChannelCount();
     for (unsigned int currblock = blocknum ? blocknum - 1 : blocknum; currblock < endblock && currblock < _blockCount; ++currblock)
     {
-        //        if(((unsigned char *)data)[_blockSize-2]==0x5E)_asm int 3
-        clData d(hcafileptr + (currblock * _blockSize), _blockSize);
-        _cipher.Mask(d.getData(), _blockSize);
+        const unsigned int frameSize = _frameOffsets[currblock + 1] - _frameOffsets[currblock];
+        clData d(hcafileptr + _frameOffsets[currblock], frameSize);
+        _cipher.Mask(d.getData(), frameSize);
         int magic = d.GetBit(16); // Fixed as 0xFFFF
         if (magic == 0xFFFF) {
+            // v3.0 noise RNG
+            unsigned int random = _blockRandom.empty() ? 1 : _blockRandom[currblock];
             int a = (d.GetBit(9) << 8) - d.GetBit(7);
-            for (unsigned int i = 0; i < _channelCount; ++i) channels[i].Decode1(&d, _comp_r09, a, _ath.GetTable());
+            for (unsigned int i = 0; i < _channelCount; ++i) channels[i].Decode1(&d, _comp_r09, a, _ath.GetTable(), _version, _comp_r01, _comp_r02);
             for (unsigned int i = 0; i < 8; ++i) {
                 for (unsigned int j = 0; j < _channelCount; ++j) channels[j].Decode2(&d);
-                if (currblock >= blocknum || i == 7)
+                const bool output = currblock >= blocknum || i == 7;
+                for (unsigned int j = 0; j < hfrChannels; ++j) {
+                    channels[j].DecodeNoise(_comp_r01, _ms_stereo, random);
+                    if (output) channels[j].Decode3(_comp_r09, _comp_r08, _comp_r07 + _comp_r06, _comp_r05, _version);
+                }
+                if (output)
                 {
-                    for (unsigned int j = 0; j < _channelCount; ++j) channels[j].Decode3(_comp_r09, _comp_r08, _comp_r07 + _comp_r06, _comp_r05);
-                    for (unsigned int j = 0; j < _channelCount - 1; ++j) channels[j].Decode4(i, _comp_r05 - _comp_r06, _comp_r06, _comp_r07);
+                    for (unsigned int j = 0; j < _channelCount - 1; ++j) channels[j].Decode4(i, _comp_r05 - _comp_r06, _comp_r06, _comp_r07, _ms_stereo);
                     if (stop) return;
                     for (unsigned int j = 0; j < _channelCount; ++j) channels[j].Decode5(wavebuffer + j, _channelCount, _volume);
                 }
@@ -908,6 +988,14 @@ unsigned int clHCA::get_blockSize() const
 {
     return _blockSize;
 }
+unsigned int clHCA::get_version() const
+{
+    return _version;
+}
+bool clHCA::is_vbr() const
+{
+    return _blockSize == 0;
+}
 
 //--------------------------------------------------
 // ATH
@@ -986,7 +1074,7 @@ void clHCA::clATH::Init1(unsigned int key) {
 //--------------------------------------------------
 clHCA::clCipher::clCipher() { Init0(); }
 bool clHCA::clCipher::Init(int type, unsigned int key1, unsigned int key2) {
-    if (!(key1 | key2))type = 0;
+    if (type == 56 && !(key1 | key2))type = 0; // 鍵0は暗号化なし扱い (鍵無し暗号化(1)には影響しない)
     switch (type) {
     case 0:Init0(); break;
     case 1:Init1(); break;
@@ -1069,9 +1157,10 @@ void clHCA::clCipher::Init56_CreateTable(unsigned char *r, unsigned char key) {
 //--------------------------------------------------
 // データ
 //--------------------------------------------------
-clHCA::clData::clData(void *data, int size) :_data(new unsigned char[size + 1]), _size(size * 8 - 16), _bit(0)
+clHCA::clData::clData(void *data, int size) :_data(new unsigned char[size + 1 + 8]), _size(size * 8 - 16), _bit(0)
 {
     memcpy(_data + 1, data, size);
+    memset(_data + 1 + size, 0, 8); // Decode2の64ビット先読み用の余白
 }
 clHCA::clData::~clData()
 {
@@ -1157,8 +1246,8 @@ bool clHCA::Decode(void *data, unsigned int size, unsigned int address) {
             _comp_r06 = comp->r06;
             _comp_r07 = comp->r07;
             _comp_r08 = comp->r08;
+            _ms_stereo = comp->reserve1;
             if (!((_blockSize >= 8 && _blockSize <= 0xFFFF) || (_blockSize == 0)))return false;
-            if (!(_comp_r01 <= _comp_r02 && _comp_r02 <= 0x1F))return false;
         }
 
         // dec
@@ -1173,8 +1262,8 @@ bool clHCA::Decode(void *data, unsigned int size, unsigned int address) {
             _comp_r06 = ((dec->enableCount2) ? dec->count2 : dec->count1) + 1;
             _comp_r07 = _comp_r05 - _comp_r06;
             _comp_r08 = 0;
+            _ms_stereo = 0;
             if (!((_blockSize >= 8 && _blockSize <= 0xFFFF) || (_blockSize == 0)))return false;
-            if (!(_comp_r01 <= _comp_r02 && _comp_r02 <= 0x1F))return false;
             if (!_comp_r03)_comp_r03 = 1;
         }
         else {
@@ -1186,17 +1275,18 @@ bool clHCA::Decode(void *data, unsigned int size, unsigned int address) {
             stVBR *vbr = (stVBR *)s; s += sizeof(stVBR);
             _vbr_r01 = bswap(vbr->r01);
             _vbr_r02 = bswap(vbr->r02);
-            if (!(_blockSize == 0 && _vbr_r01 <= 0x1FF))return false;
+            if (!(_blockSize == 0 && _vbr_r01 > 8 && _vbr_r01 <= 0x1FF))return false;
         }
         else {
             _vbr_r01 = 0;
             _vbr_r02 = 0;
+            if (_blockSize == 0)return false; // VBRにはvbrチャンクが必要
         }
 
         // ath
         if ((*(unsigned int *)s & 0x7F7F7F7F) == 0x00687461) {
             stATH *ath = (stATH *)s; s += 6;//s+=sizeof(stATH);
-            _ath_type = ath->type;
+            _ath_type = bswap(ath->type);
         }
         else {
             _ath_type = (_version<0x200) ? 1 : 0;//v1.3ではデフォルト値が1になってたが、v2.0からATHテーブルが廃止されてるみたいなので0に
@@ -1257,6 +1347,24 @@ bool clHCA::Decode(void *data, unsigned int size, unsigned int address) {
         // 値チェック(ヘッダの改変ミスによるエラーを回避するため)
         if (!_comp_r03)_comp_r03 = 1;//0での除算を防ぐため
 
+        // 分解能: v2.0以前は1～15固定、v3.0から最小分解能0(ノイズ補間)等を許可
+        if (_version < HCA_VERSION_V300) {
+            if (!(_comp_r01 == 1 && _comp_r02 == 15))return false;
+        }
+        else {
+            if (!(_comp_r01 <= _comp_r02 && _comp_r02 <= 15))return false;
+        }
+
+        // バンド数チェック (不正な値による配列外アクセスを防ぐ)
+        if (_comp_r03 > _channelCount)return false;
+        if (_comp_r05 > 0x80 || _comp_r05 == 0)return false;
+        if (_comp_r06 + _comp_r07 > _comp_r05 || _comp_r06 + _comp_r07 == 0)return false;
+        if (_comp_r07 > _comp_r06)return false;
+        if (_comp_r08 > 0x80)return false;
+
+        // HFRグループ数
+        _comp_r09 = ceil2(_comp_r05 - (_comp_r06 + _comp_r07), _comp_r08);
+
         return true;
     }
 
@@ -1265,8 +1373,7 @@ bool clHCA::Decode(void *data, unsigned int size, unsigned int address) {
 
 bool clHCA::PrepDecode(stChannel* channels)
 {
-    if (!(_comp_r01 == 1 && _comp_r02 == 15))return false;
-    _comp_r09 = ceil2(_comp_r05 - (_comp_r06 + _comp_r07), _comp_r08);
+    // 分解能・バンド数はヘッダ解析(Decode)で検証済み
     char r[0x10]; memset(r, 0, sizeof(r));
     unsigned int b = _channelCount / _comp_r03;
     if (_comp_r07&&b>1) {
@@ -1288,15 +1395,98 @@ bool clHCA::PrepDecode(stChannel* channels)
         channels[i].type = r[i % _channelCount];
         channels[i].value3 = &channels[i].value[_comp_r06 + _comp_r07];
         channels[i].count = _comp_r06 + ((r[i % _channelCount] != 2) ? _comp_r07 : 0);
+        channels[i].noiseCount = 0;
+        channels[i].validCount = 0;
     }
     return true;
+}
+
+//--------------------------------------------------
+// v3.02: アンビソニックスではノイズ補間/HFRは先頭チャンネルのみ
+//--------------------------------------------------
+unsigned int clHCA::HfrChannelCount() const
+{
+    return (_comp_r04 & HCA_CHANNEL_CONFIG_AMBISONICS) ? 1 : _channelCount;
+}
+
+//--------------------------------------------------
+// フレーム位置の索引を作成
+//   CBR: 固定サイズ
+//   VBR: フレームは同期ワード0xFFFFで始まり、CRC16(フレーム全体)==0で終わる。
+//        各フレームの終端を、CRCが0になり次の同期ワードが続く位置として探す。
+//--------------------------------------------------
+bool clHCA::BuildFrameIndex(const unsigned char *data, size_t size)
+{
+    _frameOffsets.assign(_blockCount + 1, 0);
+    if (_blockSize) {
+        if ((size_t)_blockCount * _blockSize > size)return false;
+        for (unsigned int i = 0; i <= _blockCount; ++i) _frameOffsets[i] = i * _blockSize;
+        return true;
+    }
+
+    // VBR: the vbr chunk's max frame size is used as a hint only; the search is bounded by
+    // the HCA frame size limit so that a too-small hint doesn't reject the file.
+    size_t pos = 0;
+    for (unsigned int i = 0; i < _blockCount; ++i) {
+        if (pos + 8 > size || data[pos] != 0xFF || data[pos + 1] != 0xFF)return false;
+        _frameOffsets[i] = (unsigned int)pos;
+        const bool last = (i + 1 == _blockCount);
+        size_t limit = size - pos;
+        if (limit > 0xFFFF) limit = 0xFFFF;
+        size_t frameSize = 0;
+        unsigned short crc = 0;
+        for (size_t len = 1; len <= limit; ++len) {
+            crc = CheckSum((void *)(data + pos + len - 1), 1, crc);
+            if (len < 8 || crc != 0)continue;
+            size_t next = pos + len;
+            if (last || (next + 1 < size && data[next] == 0xFF && data[next + 1] == 0xFF)) {
+                frameSize = len;
+                break;
+            }
+        }
+        if (!frameSize)return false;
+        pos += frameSize;
+    }
+    _frameOffsets[_blockCount] = (unsigned int)pos;
+    return true;
+}
+
+//--------------------------------------------------
+// v3.0 ノイズ補間の乱数状態をブロックごとに事前計算
+//   乱数はファイル先頭から全チャンネル・全サブフレームで連続して進むため、
+//   マルチスレッドで任意のブロックからデコードできるよう開始状態を記録する。
+//   乱数の進み方はスケール情報(Decode1)だけで決まるので、スペクトル復号は不要。
+//--------------------------------------------------
+void clHCA::BuildNoiseSeeds()
+{
+    _blockRandom.clear();
+    if (_comp_r01 != 0)return; // 最小分解能が1以上ならノイズ補間は行われない
+
+    _blockRandom.resize(_blockCount);
+    std::vector<stChannel> channels(_channelCount);
+    PrepDecode(channels.data());
+    const unsigned int hfrChannels = HfrChannelCount();
+    unsigned int random = 1;
+    for (unsigned int b = 0; b < _blockCount; ++b) {
+        _blockRandom[b] = random;
+        const unsigned int frameSize = _frameOffsets[b + 1] - _frameOffsets[b];
+        clData d(hcafileptr + _frameOffsets[b], frameSize);
+        _cipher.Mask(d.getData(), frameSize);
+        if (d.GetBit(16) != 0xFFFF)continue; // AsyncDecodeでも飛ばされるブロック
+        int a = (d.GetBit(9) << 8) - d.GetBit(7);
+        unsigned int steps = 0;
+        for (unsigned int i = 0; i < _channelCount; ++i) channels[i].Decode1(&d, _comp_r09, a, _ath.GetTable(), _version, _comp_r01, _comp_r02);
+        for (unsigned int i = 0; i < hfrChannels; ++i) steps += channels[i].NoiseSteps(_comp_r01, _ms_stereo);
+        for (unsigned int i = 0; i < steps * 8; ++i) random = 0x343FD * random + 0x269EC3;
+    }
 }
 
 //--------------------------------------------------
 // デコード第一段階
 //   ベースデータの読み込み
 //--------------------------------------------------
-void clHCA::stChannel::Decode1(clData *data, unsigned int a, int b, unsigned char *ath) {
+//   a: HFRグループ数, b: ノイズレベル, minRes/maxRes: 分解能の範囲 (v2.0以前は1/15)
+void clHCA::stChannel::Decode1(clData *data, unsigned int a, int b, unsigned char *ath, unsigned int version, unsigned int minRes, unsigned int maxRes) {
     static unsigned char scalelist[] = {
         // v2.0
         0x0E,0x0E,0x0E,0x0E,0x0E,0x0E,0x0D,0x0D,
@@ -1333,16 +1523,23 @@ void clHCA::stChannel::Decode1(clData *data, unsigned int a, int b, unsigned cha
     };
     static float *valueFloat = (float *)valueInt;
     static float *scaleFloat = (float *)scaleInt;
+    const bool v3 = version >= HCA_VERSION_V300;
+
+    // スケールファクタ
+    // v3.0: HFRグループのスケールも続けて読む (value3 == &value[count] に格納される)
+    unsigned int sfCount = count;
+    if (v3 && type != 2 && a > 0) sfCount += a;
+    if (sfCount > 0x80) sfCount = 0x80;
     int v = data->GetBit(3);
     if (v >= 6) {
-        for (unsigned int i = 0; i < count; i++)value[i] = data->GetBit(6);
+        for (unsigned int i = 0; i < sfCount; i++)value[i] = data->GetBit(6);
     }
     else if (v) {
-        int v1 = data->GetBit(6), v2 = (1 << v) - 1, v3 = v2 >> 1, v4;
+        int v1 = data->GetBit(6), v2 = (1 << v) - 1, v3d = v2 >> 1, v4;
         value[0] = v1;
-        for (unsigned int i = 1; i < count; i++) {
+        for (unsigned int i = 1; i < sfCount; i++) {
             v4 = data->GetBit(v);
-            if (v4 != v2) { v1 += v4 - v3; }
+            if (v4 != v2) { v1 = (v1 + v4 - v3d) & 0x3F; } // 6ビットに制限 (v3.0ライブラリと同じ。不正な鍵での範囲外参照も防ぐ)
             else { v1 = data->GetBit(6); }
             value[i] = v1;
         }
@@ -1350,20 +1547,60 @@ void clHCA::stChannel::Decode1(clData *data, unsigned int a, int b, unsigned cha
     else {
         memset(value, 0, 0x80);
     }
+
     if (type == 2) {
-        v = data->CheckBit(4); value2[0] = v;
-        if (v < 15)for (int i = 0; i < 8; i++)value2[i] = data->GetBit(4);
+        // インテンシティステレオ
+        v = data->CheckBit(4);
+        if (!v3) {
+            value2[0] = v;
+            if (v < 15)for (int i = 0; i < 8; i++)value2[i] = data->GetBit(4);
+        }
+        else if (v < 15) {
+            // v3.0: 差分符号化 (deltaBits==3 は固定4ビット)
+            data->AddBit(4);
+            int deltaBits = data->GetBit(2);
+            value2[0] = v;
+            if (deltaBits == 3) {
+                for (int i = 1; i < 8; i++)value2[i] = data->GetBit(4);
+            }
+            else {
+                int bmax = (2 << deltaBits) - 1;
+                int bits = deltaBits + 1;
+                for (int i = 1; i < 8; i++) {
+                    int delta = data->GetBit(bits);
+                    if (delta == bmax) v = data->GetBit(4);
+                    else v = v - (bmax >> 1) + delta;
+                    v = clamp(v, 0, 15); // 本来は不正値 (テーブル範囲外参照を防ぐ)
+                    value2[i] = v;
+                }
+            }
+        }
+        else {
+            data->AddBit(4);
+            for (int i = 0; i < 8; i++)value2[i] = 7;
+        }
     }
-    else {
+    else if (!v3) {
+        // v2.0: HFRグループのスケール
         for (unsigned int i = 0; i < a; i++)value3[i] = data->GetBit(6);
     }
+
+    // 分解能
+    noiseCount = 0;
+    validCount = 0;
     for (unsigned int i = 0; i < count; i++) {
         v = value[i];
         if (v) {
             v = ath[i] + ((b + i) >> 8) - ((v * 5) >> 1) + 1;
             if (v < 0)v = 15;
-            else if (v >= 0x39)v = 1;
-            else v = scalelist[v];
+            else if (v <= 56)v = scalelist[v];
+            else if (v <= 65)v = 1;
+            else v = 0;
+            // v3.0: 最小/最大分解能で制限 (v2.0以前は1/15固定なので従来と同じ結果)
+            if (v > (int)maxRes)v = maxRes;
+            else if (v < (int)minRes)v = minRes;
+            if (v < 1) noises[noiseCount++] = i;
+            else noises[0x80 - 1 - validCount++] = i;
         }
         scale[i] = v;
     }
@@ -1399,68 +1636,128 @@ void clHCA::stChannel::Decode2(clData *data) {
         +0,+0,+1,+1,-1,-1,+2,-2,+3,-3,+4,-4,+5,-5,+6,-6,
         +0,+0,+1,-1,+2,-2,+3,-3,+4,-4,+5,-5,+6,-6,+7,-7,
     };
-    for (unsigned int i = 0; i<count; ++i) {
+    // ビット読み込みはclData::GetBitと同じ結果になるが、64ビットのキャッシュをレジスタに置く。
+    // 読み込みはキャッシュのシフトだけで済み、メモリからの読み込みは数係数に1回になる。
+    // (係数ごとの読み込み位置が前の係数に依存するため、この依存の連鎖の長さが速度を決める)
+    //   cache: 位置bitから始まるビットを左詰め, avail: cache内の有効ビット数
+    //   size(フレーム末尾のCRCを除く)を超える読み込みは従来どおり0を返す
+    const unsigned char *const buf = data->_data + 1;
+    const int size = data->_size;
+    int bit = data->_bit;
+    unsigned long long cache = 0;
+    int avail = 0;
+    const unsigned int n = count;
+    for (unsigned int i = 0; i<n; ++i) {
         unsigned int s = scale[i];
         int bitSize = list1[s];
-        unsigned int v = data->GetBit(bitSize);
+        if (avail < 12) { // 最大読み込みビット数は12
+            if (bit < size) { // bit < size なら8バイト読んでもバッファ(+8バイトの余白)内
+                unsigned long long w;
+                memcpy(&w, buf + (bit >> 3), 8);
+                cache = bswap(w) << (bit & 7);
+                avail = 64 - (bit & 7);
+            }
+            else {
+                cache = 0;
+                avail = 64;
+            }
+        }
+        unsigned int v = (bitSize <= size - bit) ? (unsigned int)((cache >> 1) >> (63 - bitSize)) : 0;
+        int used;
+        float f;
         if (s & 0xFFFFFFF8) {
             int v2 = v >> 1;
             int v3 = -v2; // Coerce MSVC to output cmove instead of je instruction
-            int v1 = (v & 1) ? v3 : v2;
-            block[i] = base[i] * v1;
-            if (!v1)data->AddBit(-1);
+            f = (float)((v & 1) ? v3 : v2);
+            used = bitSize - (v2 == 0); // 0は符号ビットなし
         }
         else {
             v += s << 4;
-            data->AddBit(list2[v] - bitSize);
-            block[i] = base[i] * list3[v];
+            used = list2[v];
+            f = list3[v];
         }
+        cache <<= used;
+        avail -= used;
+        bit += used;
+        block[i] = base[i] * f;
     }
-    memset(&block[count], 0, sizeof(float)*(0x80 - count));
+    data->_bit = bit;
+    memset(&block[n], 0, sizeof(float)*(0x80 - n));
 }
 
 //--------------------------------------------------
 // デコード第三段階
 //   ブロックデータ修正その１ ※v2.0から追加
 //--------------------------------------------------
-void clHCA::stChannel::Decode3(unsigned int a, unsigned int b, unsigned int c, unsigned int d) {
-    if (type != 2 && b>0) {
-        static unsigned int listInt[2][0x40] = {
-            {
-                0x00000000,0x00000000,0x32A0B051,0x32D61B5E,0x330EA43A,0x333E0F68,0x337D3E0C,0x33A8B6D5,
-                0x33E0CCDF,0x3415C3FF,0x34478D75,0x3484F1F6,0x34B123F6,0x34EC0719,0x351D3EDA,0x355184DF,
-                0x358B95C2,0x35B9FCD2,0x35F7D0DF,0x36251958,0x365BFBB8,0x36928E72,0x36C346CD,0x370218AF,
-                0x372D583F,0x3766F85B,0x3799E046,0x37CD078C,0x3808980F,0x38360094,0x38728177,0x38A18FAF,
-                0x38D744FD,0x390F6A81,0x393F179A,0x397E9E11,0x39A9A15B,0x39E2055B,0x3A16942D,0x3A48A2D8,
-                0x3A85AAC3,0x3AB21A32,0x3AED4F30,0x3B1E196E,0x3B52A81E,0x3B8C57CA,0x3BBAFF5B,0x3BF9295A,
-                0x3C25FED7,0x3C5D2D82,0x3C935A2B,0x3CC4563F,0x3D02CD87,0x3D2E4934,0x3D68396A,0x3D9AB62B,
-                0x3DCE248C,0x3E0955EE,0x3E36FD92,0x3E73D290,0x3EA27043,0x3ED87039,0x3F1031DC,0x3F40213B,
-            },{
-                0x3F800000,0x3FAA8D26,0x3FE33F89,0x4017657D,0x4049B9BE,0x40866491,0x40B311C4,0x40EE9910,
-                0x411EF532,0x4153CCF1,0x418D1ADF,0x41BC034A,0x41FA83B3,0x4226E595,0x425E60F5,0x429426FF,
-                0x42C5672A,0x43038359,0x432F3B79,0x43697C38,0x439B8D3A,0x43CF4319,0x440A14D5,0x4437FBF0,
-                0x4475257D,0x44A3520F,0x44D99D16,0x4510FA4D,0x45412C4D,0x4580B1ED,0x45AB7A3A,0x45E47B6D,
-                0x461837F0,0x464AD226,0x46871F62,0x46B40AAF,0x46EFE4BA,0x471FD228,0x4754F35B,0x478DDF04,
-                0x47BD08A4,0x47FBDFED,0x4827CD94,0x485F9613,0x4894F4F0,0x48C67991,0x49043A29,0x49302F0E,
-                0x496AC0C7,0x499C6573,0x49D06334,0x4A0AD4C6,0x4A38FBAF,0x4A767A41,0x4AA43516,0x4ADACB94,
-                0x4B11C3D3,0x4B4238D2,0x4B8164D2,0x4BAC6897,0x4BE5B907,0x4C190B88,0x4C4BEC15,0x00000000,
-            }
-        };
-        static float *listFloat = (float *)listInt[1];
-        for (unsigned int i = 0; i<a; ++i) {
-            for (unsigned int j = 0, k = c, l = c - 1; j<b && k<d; ++j, --l, ++k) {
-                block[k] = listFloat[value3[i] - value[l]] * block[l];
-            }
-        }
-        block[0x80 - 1] = 0;
+// HFR/ノイズ補間用のスケール変換テーブル (先頭に0.0が1つ、インデックスは差分+63)
+static const unsigned int scaleConversionInt[0x80] = {
+    0x00000000,0x32A0B051,0x32D61B5E,0x330EA43A,0x333E0F68,0x337D3E0C,0x33A8B6D5,0x33E0CCDF,
+    0x3415C3FF,0x34478D75,0x3484F1F6,0x34B123F6,0x34EC0719,0x351D3EDA,0x355184DF,0x358B95C2,
+    0x35B9FCD2,0x35F7D0DF,0x36251958,0x365BFBB8,0x36928E72,0x36C346CD,0x370218AF,0x372D583F,
+    0x3766F85B,0x3799E046,0x37CD078C,0x3808980F,0x38360094,0x38728177,0x38A18FAF,0x38D744FD,
+    0x390F6A81,0x393F179A,0x397E9E11,0x39A9A15B,0x39E2055B,0x3A16942D,0x3A48A2D8,0x3A85AAC3,
+    0x3AB21A32,0x3AED4F30,0x3B1E196E,0x3B52A81E,0x3B8C57CA,0x3BBAFF5B,0x3BF9295A,0x3C25FED7,
+    0x3C5D2D82,0x3C935A2B,0x3CC4563F,0x3D02CD87,0x3D2E4934,0x3D68396A,0x3D9AB62B,0x3DCE248C,
+    0x3E0955EE,0x3E36FD92,0x3E73D290,0x3EA27043,0x3ED87039,0x3F1031DC,0x3F40213B,0x3F800000,
+    0x3FAA8D26,0x3FE33F89,0x4017657D,0x4049B9BE,0x40866491,0x40B311C4,0x40EE9910,0x411EF532,
+    0x4153CCF1,0x418D1ADF,0x41BC034A,0x41FA83B3,0x4226E595,0x425E60F5,0x429426FF,0x42C5672A,
+    0x43038359,0x432F3B79,0x43697C38,0x439B8D3A,0x43CF4319,0x440A14D5,0x4437FBF0,0x4475257D,
+    0x44A3520F,0x44D99D16,0x4510FA4D,0x45412C4D,0x4580B1ED,0x45AB7A3A,0x45E47B6D,0x461837F0,
+    0x464AD226,0x46871F62,0x46B40AAF,0x46EFE4BA,0x471FD228,0x4754F35B,0x478DDF04,0x47BD08A4,
+    0x47FBDFED,0x4827CD94,0x485F9613,0x4894F4F0,0x48C67991,0x49043A29,0x49302F0E,0x496AC0C7,
+    0x499C6573,0x49D06334,0x4A0AD4C6,0x4A38FBAF,0x4A767A41,0x4AA43516,0x4ADACB94,0x4B11C3D3,
+    0x4B4238D2,0x4B8164D2,0x4BAC6897,0x4BE5B907,0x4C190B88,0x4C4BEC15,0x00000000,0x00000000,
+};
+static const float *scaleConversion = (const float *)scaleConversionInt;
+
+//--------------------------------------------------
+// ノイズ補間 ※v3.0から (最小分解能0のとき)
+//   分解能0のバンドを、符号化されたバンドから疑似乱数で選んで補間
+//--------------------------------------------------
+unsigned int clHCA::stChannel::NoiseSteps(unsigned int minRes, unsigned int msStereo) const {
+    if (minRes > 0 || validCount == 0 || noiseCount == 0)return 0;
+    if (msStereo && type != 1)return 0;
+    return noiseCount;
+}
+void clHCA::stChannel::DecodeNoise(unsigned int minRes, unsigned int msStereo, unsigned int &random) {
+    unsigned int n = NoiseSteps(minRes, msStereo);
+    for (unsigned int i = 0; i < n; i++) {
+        random = 0x343FD * random + 0x269EC3;
+        unsigned int r = (random >> 16) & 0x7FFF;
+        unsigned int target = noises[i];
+        unsigned int source = noises[0x80 - validCount + ((r * validCount) >> 15)];
+        int sc = value[target] - value[source] + 62;
+        if (sc < 0)sc = 0;
+        block[target] = scaleConversion[sc] * block[source];
     }
+}
+
+//   a: HFRグループ数, b: グループあたりのバンド数, c: 開始バンド, d: 全バンド数
+void clHCA::stChannel::Decode3(unsigned int a, unsigned int b, unsigned int c, unsigned int d, unsigned int version) {
+    // HFRグループが0でもb>0なら、下の block[high - 1] = 0 で最上位の符号化バンドが0になる (CRIライブラリ/vgmstreamと同じ)
+    if (type == 2 || b == 0)return;
+    // v3.0: 低域側のコピー元はグループ数の半分まで下がり、その後は上がる (v2.0は常に下がる)
+    const unsigned int limit = (version >= HCA_VERSION_V300) ? (a >> 1) : a;
+    int high = c, low = (int)c - 1;
+    for (unsigned int i = 0; i < a; ++i) {
+        const int step = (i < limit) ? -1 : 1;
+        for (unsigned int j = 0; j < b; ++j) {
+            if (high >= (int)d || low < 0)break;
+            int sc = value3[i] - value[low] + 63;
+            if (sc < 0)sc = 0;
+            block[high++] = scaleConversion[sc] * block[low];
+            low += step;
+        }
+    }
+    block[high - 1] = 0;
 }
 
 //--------------------------------------------------
 // デコード第四段階
 //   ブロックデータ修正その２
 //--------------------------------------------------
-void clHCA::stChannel::Decode4(int index, unsigned int a, unsigned int b, unsigned int c) {
+//   a: ステレオバンド数(全-基本), b: 基本バンド数, c: ステレオバンド数, msStereo: M/Sステレオ(v3.0)
+void clHCA::stChannel::Decode4(int index, unsigned int a, unsigned int b, unsigned int c, unsigned int msStereo) {
     if (type == 1 && c) {
         static unsigned int listInt[] = {
             0x40000000,0x3FEDB6DB,0x3FDB6DB7,0x3FC92492,0x3FB6DB6E,0x3FA49249,0x3F924925,0x3F800000,
@@ -1474,6 +1771,19 @@ void clHCA::stChannel::Decode4(int index, unsigned int a, unsigned int b, unsign
             *(d++) = *s*f2;
             const auto tmp = *s*f1;
             *(s++) = tmp;
+        }
+
+        // v3.0: M/Sステレオ (基本バンドを Mid/Side から L/R に戻す)
+        if (msStereo) {
+            const float ratio = 0.707106769084930419921875f; // 1/sqrt(2)
+            float *l = block;
+            float *r = this[1].block;
+            for (unsigned int i = 0; i < b; i++) {
+                float cl = (l[i] + r[i]) * ratio;
+                float cr = (l[i] - r[i]) * ratio;
+                l[i] = cl;
+                r[i] = cr;
+            }
         }
     }
 }
@@ -1636,6 +1946,153 @@ void clHCA::stChannel::Decode5(float* wavebuffer, unsigned int channelCount, flo
             0xBF7FF688,0xBF7FF9D0,0xBF7FFC32,0xBF7FFDDA,0xBF7FFEED,0xBF7FFF8F,0xBF7FFFDF,0xBF7FFFFC,
         }
     };
+#if HCA_USE_SSE2
+    // SSE2版: 4要素以上の段をベクトル化。演算(乗算・加減算)と順序はスカラー版と同じなので結果はビット単位で一致する。
+    float *bufA = block, *bufB = wav1;
+    for (unsigned int i = 0, count1 = 1, count2 = 0x40; i<7; ++i, count1 <<= 1, count2 >>= 1) {
+        const float *src = bufA;
+        float *dst = bufB;
+        if (count2 == 1) {
+            // dst[2j] = b+a, dst[2j+1] = a-b (4グループずつ)
+            for (unsigned int j = 0; j<count1; j += 4) {
+                __m128 x0 = _mm_loadu_ps(src + j * 2);
+                __m128 x1 = _mm_loadu_ps(src + j * 2 + 4);
+                __m128 a = _mm_shuffle_ps(x0, x1, _MM_SHUFFLE(2, 0, 2, 0));
+                __m128 b = _mm_shuffle_ps(x0, x1, _MM_SHUFFLE(3, 1, 3, 1));
+                __m128 sum = _mm_add_ps(b, a), dif = _mm_sub_ps(a, b);
+                _mm_storeu_ps(dst + j * 2, _mm_unpacklo_ps(sum, dif));
+                _mm_storeu_ps(dst + j * 2 + 4, _mm_unpackhi_ps(sum, dif));
+            }
+            float *w = bufA; bufA = bufB; bufB = w;
+            continue;
+        }
+        if (count2 == 2) {
+            // dst[4j..] = [b0+a0, b1+a1, a0-b0, a1-b1]
+            for (unsigned int j = 0; j<count1; ++j) {
+                __m128 x = _mm_loadu_ps(src + j * 4);
+                __m128 a = _mm_shuffle_ps(x, x, _MM_SHUFFLE(2, 0, 2, 0));
+                __m128 b = _mm_shuffle_ps(x, x, _MM_SHUFFLE(3, 1, 3, 1));
+                _mm_storeu_ps(dst + j * 4, _mm_shuffle_ps(_mm_add_ps(b, a), _mm_sub_ps(a, b), _MM_SHUFFLE(1, 0, 1, 0)));
+            }
+            float *w = bufA; bufA = bufB; bufB = w;
+            continue;
+        }
+        for (unsigned int j = 0; j<count1; ++j, src += count2 * 2, dst += count2 * 2) {
+            float *d2 = dst + count2;
+            if (count2 >= 4) {
+                for (unsigned int k = 0; k<count2; k += 4) {
+                    __m128 x0 = _mm_loadu_ps(src + k * 2);
+                    __m128 x1 = _mm_loadu_ps(src + k * 2 + 4);
+                    __m128 a = _mm_shuffle_ps(x0, x1, _MM_SHUFFLE(2, 0, 2, 0));
+                    __m128 b = _mm_shuffle_ps(x0, x1, _MM_SHUFFLE(3, 1, 3, 1));
+                    _mm_storeu_ps(dst + k, _mm_add_ps(b, a));
+                    _mm_storeu_ps(d2 + k, _mm_sub_ps(a, b));
+                }
+            }
+            else {
+                for (unsigned int k = 0; k<count2; ++k) {
+                    float a = src[k * 2];
+                    float b = src[k * 2 + 1];
+                    dst[k] = b + a;
+                    d2[k] = a - b;
+                }
+            }
+        }
+        float *w = bufA; bufA = bufB; bufB = w;
+    }
+    for (unsigned int i = 0, count1 = 0x40, count2 = 1; i<7; ++i, count1 >>= 1, count2 <<= 1) {
+        const float *c1 = (const float *)list1Int[i];
+        const float *c2 = (const float *)list2Int[i];
+        const float *s1 = bufA;
+        float *d1 = bufB;
+        if (count2 == 1) {
+            // dst[2j] = a*c - b*e, dst[2j+1] = a*e + b*c (4グループずつ)
+            for (unsigned int j = 0; j<count1; j += 4) {
+                __m128 x0 = _mm_loadu_ps(s1 + j * 2);
+                __m128 x1 = _mm_loadu_ps(s1 + j * 2 + 4);
+                __m128 a = _mm_shuffle_ps(x0, x1, _MM_SHUFFLE(2, 0, 2, 0));
+                __m128 b = _mm_shuffle_ps(x0, x1, _MM_SHUFFLE(3, 1, 3, 1));
+                __m128 c = _mm_loadu_ps(c1 + j), e = _mm_loadu_ps(c2 + j);
+                __m128 r1 = _mm_sub_ps(_mm_mul_ps(a, c), _mm_mul_ps(b, e));
+                __m128 r2 = _mm_add_ps(_mm_mul_ps(a, e), _mm_mul_ps(b, c));
+                _mm_storeu_ps(d1 + j * 2, _mm_unpacklo_ps(r1, r2));
+                _mm_storeu_ps(d1 + j * 2 + 4, _mm_unpackhi_ps(r1, r2));
+            }
+            float *w = bufA; bufA = bufB; bufB = w;
+            continue;
+        }
+        if (count2 == 2) {
+            // dst[4j..] = [r1_0, r1_1, r2_1, r2_0] (2グループずつ)
+            for (unsigned int j = 0; j<count1; j += 2) {
+                __m128 x0 = _mm_loadu_ps(s1 + j * 4);
+                __m128 x1 = _mm_loadu_ps(s1 + j * 4 + 4);
+                __m128 a = _mm_shuffle_ps(x0, x1, _MM_SHUFFLE(1, 0, 1, 0));
+                __m128 b = _mm_shuffle_ps(x0, x1, _MM_SHUFFLE(3, 2, 3, 2));
+                __m128 c = _mm_loadu_ps(c1 + j * 2), e = _mm_loadu_ps(c2 + j * 2);
+                __m128 r1 = _mm_sub_ps(_mm_mul_ps(a, c), _mm_mul_ps(b, e));
+                __m128 r2 = _mm_add_ps(_mm_mul_ps(a, e), _mm_mul_ps(b, c));
+                _mm_storeu_ps(d1 + j * 4, _mm_shuffle_ps(r1, r2, _MM_SHUFFLE(0, 1, 1, 0)));
+                _mm_storeu_ps(d1 + j * 4 + 4, _mm_shuffle_ps(r1, r2, _MM_SHUFFLE(2, 3, 3, 2)));
+            }
+            float *w = bufA; bufA = bufB; bufB = w;
+            continue;
+        }
+        for (unsigned int j = 0; j<count1; ++j, s1 += count2 * 2, d1 += count2 * 2, c1 += count2, c2 += count2) {
+            const float *s2 = s1 + count2;
+            float *d2 = d1 + count2 * 2 - 1;
+            if (count2 >= 4) {
+                for (unsigned int k = 0; k<count2; k += 4) {
+                    __m128 a = _mm_loadu_ps(s1 + k);
+                    __m128 b = _mm_loadu_ps(s2 + k);
+                    __m128 c = _mm_loadu_ps(c1 + k);
+                    __m128 e = _mm_loadu_ps(c2 + k);
+                    _mm_storeu_ps(d1 + k, _mm_sub_ps(_mm_mul_ps(a, c), _mm_mul_ps(b, e)));
+                    __m128 r = _mm_add_ps(_mm_mul_ps(a, e), _mm_mul_ps(b, c));
+                    _mm_storeu_ps(d2 - k - 3, _mm_shuffle_ps(r, r, _MM_SHUFFLE(0, 1, 2, 3)));
+                }
+            }
+            else {
+                for (unsigned int k = 0; k<count2; ++k) {
+                    float a = s1[k];
+                    float b = s2[k];
+                    float c = c1[k];
+                    float e = c2[k];
+                    d1[k] = a * c - b * e;
+                    *(d2 - k) = a * e + b * c;
+                }
+            }
+        }
+        float *w = bufA; bufA = bufB; bufB = w;
+    }
+
+    // 窓掛け・重ね合わせ
+    const float *win = (const float *)list3Int;
+    float *prev = wav2;
+    alignas(16) float tmp[0x80];
+    const __m128 vol = _mm_set1_ps(volume), lo = _mm_set1_ps(-1.f), hi = _mm_set1_ps(1.f);
+    for (unsigned int i = 0; i<0x40; i += 4) {
+        __m128 v = _mm_mul_ps(vol, _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(block + 0x40 + i), _mm_loadu_ps(win + i)), _mm_loadu_ps(prev + i)));
+        _mm_store_ps(tmp + i, _mm_min_ps(hi, _mm_max_ps(lo, v))); // clamp()と同じ (NaNはそのまま)
+    }
+    for (unsigned int i = 0; i<0x40; i += 4) {
+        __m128 rb = _mm_loadu_ps(block + 0x7C - i);
+        rb = _mm_shuffle_ps(rb, rb, _MM_SHUFFLE(0, 1, 2, 3));   // block[0x7F-i .. 0x7C-i]
+        __m128 v = _mm_mul_ps(vol, _mm_sub_ps(_mm_mul_ps(_mm_loadu_ps(win + 0x40 + i), rb), _mm_loadu_ps(prev + 0x40 + i)));
+        _mm_store_ps(tmp + 0x40 + i, _mm_min_ps(hi, _mm_max_ps(lo, v)));
+    }
+    for (unsigned int i = 0; i<0x40; i += 4) {
+        __m128 rb = _mm_loadu_ps(block + 0x3C - i);
+        rb = _mm_shuffle_ps(rb, rb, _MM_SHUFFLE(0, 1, 2, 3));   // block[0x3F-i ..]
+        __m128 rw = _mm_loadu_ps(win + 0x7C - i);
+        rw = _mm_shuffle_ps(rw, rw, _MM_SHUFFLE(0, 1, 2, 3));   // win[0x7F-i ..]
+        _mm_storeu_ps(prev + i, _mm_mul_ps(rb, rw));
+        __m128 rw2 = _mm_loadu_ps(win + 0x3C - i);
+        rw2 = _mm_shuffle_ps(rw2, rw2, _MM_SHUFFLE(0, 1, 2, 3)); // win[0x3F-i ..]
+        _mm_storeu_ps(prev + 0x40 + i, _mm_mul_ps(rw2, _mm_loadu_ps(block + i)));
+    }
+    if (channelCount == 1) memcpy(wavebuffer, tmp, sizeof(tmp));
+    else for (unsigned int i = 0; i<0x80; ++i) wavebuffer[i * channelCount] = tmp[i];
+#else
     float *s, *d, *s1, *s2;
     s = block; d = wav1;
     for (unsigned int i = 0, count1 = 1, count2 = 0x40; i<7; ++i, count1 <<= 1, count2 >>= 1) {
@@ -1685,4 +2142,5 @@ void clHCA::stChannel::Decode5(float* wavebuffer, unsigned int channelCount, flo
     s2 = wav2;
     for (unsigned int i = 0; i<0x40; ++i)*(s2++) = *(--s1)**(--s);
     for (unsigned int i = 0; i<0x40; ++i)*(s2++) = *(--s)**(s1++);
+#endif
 }

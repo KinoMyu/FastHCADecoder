@@ -2,10 +2,6 @@
 
 This program is strictly for decoding to WAV quickly. If you need a HCA streaming library, consider using [libcgss](https://github.com/hozuki/libcgss).
 
-![Screenshot](https://i.imgur.com/5zfgAch.png)
-
-Comparison between single and multi threaded modes of FastHCADecoder and the [hca decoder in C](https://github.com/Ishotihadus/hca). Tests were performed on Windows with an R9 3900X. Your mileage may vary with different hardware/OS configurations and compilers.
-
 Sample file can be found here: https://kinomyu.github.io/bgm.hca
 
 # Changes to original
@@ -14,6 +10,7 @@ Sample file can be found here: https://kinomyu.github.io/bgm.hca
  - Fixed WAV smpl chunk loop points
  - Fixed looping
  - Added support for newer hca files that require a subkey
+ - HCA v3.0 support
 
 # HCAファイルのデコード方法
 
@@ -53,8 +50,7 @@ Sample file can be found here: https://kinomyu.github.io/bgm.hca
 
 # 注意事項
 
-  一応バージョンチェックを外してますが
-  今後、v2.1以降のHCAが出てきたとき、デコードに失敗する可能性があります。
+  v1.x、v2.0、v3.0に対応しています。バージョンチェックは外してあり、v3.0より新しいファイルはv3.0として扱います。
 
   HCAヘッダの破損チェックも無効にしています。
   これはヘッダを改変しやすくするためです。
@@ -66,7 +62,9 @@ Sample file can be found here: https://kinomyu.github.io/bgm.hca
   復号鍵を指定してデコードするときは
   オプション指定デコード.batをテキストエディタで開いて、デフォルト値設定の復号鍵を変更しておくと楽です。
 
-  CBRのみ対応。VBRはデコードに失敗します。※VBRは存在しない可能性あり。
+  VBRは、同期ワードとCRCからフレーム境界を検出してデコードします。※実際のVBRファイルは確認されていないため、合成ファイルでのみテスト済み。
+
+  64ビットの鍵は -k で指定できます (例: -k 0x0002B875BC731A85 または 10進数)。
 
   コマンドプロンプトの仕様で、&を含むファイルパス(ファイル名やフォルダ名)は
   オプション指定デコード.batや、復号化.batなどのバッチファイルにドラッグ＆ドロップすると
